@@ -3,11 +3,14 @@ bridge, and — most importantly — the escape attempts that must be blocked.""
 
 import os
 import shutil
+import subprocess
+import sys
 from typing import Any
 
 import pytest
 
-from reins.sandbox import SandboxOutcome, SubprocessSandbox
+from reins.errors import SandboxError
+from reins.sandbox import FlooSandbox, SandboxOutcome, SubprocessSandbox
 from reins.types import CapabilityResult
 
 
@@ -176,6 +179,133 @@ def test_docker_sandbox_runs_a_program() -> None:
         [],
         lambda name, arguments: CapabilityResult(ok=False, error="none"),
         timeout=30.0,
+    )
+    assert outcome.ok
+    assert outcome.output.strip() == "45"
+
+
+# --- floo backend (fake SDK; live-optional) ---------------------------------------
+
+
+class _FakeStdin:
+    def __init__(self, proc: subprocess.Popen[str]) -> None:
+        self._proc = proc
+
+    def write(self, data: str) -> None:
+        assert self._proc.stdin is not None
+        self._proc.stdin.write(data)
+
+    def drain(self) -> None:
+        assert self._proc.stdin is not None
+        self._proc.stdin.flush()
+
+
+class _FakeProcess:
+    """A floo_sandbox ContainerProcess stand-in backed by a local child."""
+
+    def __init__(self, args: tuple[str, ...]) -> None:
+        self._proc = subprocess.Popen(
+            [sys.executable, *args[1:]],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        self.stdin = _FakeStdin(self._proc)
+        assert self._proc.stdout is not None
+        self.stdout = self._proc.stdout
+
+    def wait(self) -> int:
+        return self._proc.wait()
+
+
+class _FakeFlooSandbox:
+    terminated = False
+
+    def exec(self, *args: str, **kwargs: Any) -> _FakeProcess:
+        self.exec_kwargs = kwargs
+        self._process = _FakeProcess(args)
+        return self._process
+
+    def terminate(self) -> int:
+        self.terminated = True
+        self._process._proc.kill()
+        return 0
+
+
+class _FakeSdk:
+    """The floo_sandbox surface FlooSandbox uses: App, Image, Sandbox."""
+
+    def __init__(self) -> None:
+        self.created: dict[str, Any] = {}
+        self.sandbox = _FakeFlooSandbox()
+        outer = self
+
+        class App:
+            @staticmethod
+            def lookup(name: str, *, create_if_missing: bool = False) -> str:
+                outer.created["app"] = (name, create_if_missing)
+                return "app-id"
+
+        class Image:
+            @staticmethod
+            def debian_slim() -> str:
+                return "debian-slim"
+
+        class Sandbox:
+            @staticmethod
+            def create(**kwargs: Any) -> _FakeFlooSandbox:
+                outer.created["sandbox"] = kwargs
+                return outer.sandbox
+
+        self.App, self.Image, self.Sandbox = App, Image, Sandbox
+
+
+def test_floo_sandbox_bridges_capabilities_and_terminates() -> None:
+    sdk = _FakeSdk()
+    outcome = FlooSandbox(sdk=sdk).run(
+        "rows = find_orders(status='open')\nprint(len(rows), rows[0]['id'])",
+        ["find_orders"],
+        lambda name, arguments: CapabilityResult(ok=True, value=[{"id": 7}, {"id": 8}]),
+        timeout=10.0,
+    )
+    assert outcome.ok
+    assert outcome.output.strip() == "2 7"
+    # No network (like the Docker tier), one sandbox per run, always ended.
+    assert sdk.created["sandbox"]["block_network"] is True
+    assert sdk.sandbox.terminated is True
+
+
+def test_floo_sandbox_reports_program_errors_as_data() -> None:
+    outcome = FlooSandbox(sdk=_FakeSdk()).run(
+        "raise ValueError('boom')",
+        [],
+        lambda name, arguments: CapabilityResult(ok=False, error="none"),
+        timeout=10.0,
+    )
+    assert outcome.ok is False
+    assert "ValueError: boom" in (outcome.error or "")
+
+
+def test_floo_sandbox_without_package_or_key_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("FLOO_API_KEY", raising=False)
+    with pytest.raises(SandboxError) as excinfo:
+        FlooSandbox()
+    assert "→" in str(excinfo.value)  # every error ends with a next step
+
+
+@pytest.mark.skipif(
+    not (os.environ.get("REINS_FLOO_TESTS") and os.environ.get("FLOO_API_KEY")),
+    reason="needs floo-sandbox installed, FLOO_API_KEY, and REINS_FLOO_TESTS=1",
+)
+def test_floo_sandbox_live() -> None:
+    outcome = FlooSandbox().run(
+        "print(sum(range(10)))",
+        [],
+        lambda name, arguments: CapabilityResult(ok=False, error="none"),
+        timeout=60.0,
     )
     assert outcome.ok
     assert outcome.output.strip() == "45"
