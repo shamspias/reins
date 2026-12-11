@@ -142,6 +142,17 @@ agent = Agent(capabilities=[...], sandbox=MySandbox())
 Whatever the backend, every capability call a program makes is routed back through
 the harness's gate chain — the sandbox isolates *computation*, never *authority*.
 
+A remote backend ships built in: `FlooSandbox` runs the same child runtime in an
+isolated [Floo](https://getfloo.com) sandbox (no network, one sandbox per run,
+terminated when the run ends). It needs the optional `floo-sandbox` package
+(`pip install floo-sandbox`) and a `FLOO_API_KEY` in the environment:
+
+```python
+from reins.sandbox import FlooSandbox
+
+agent = Agent(capabilities=[...], sandbox=FlooSandbox())
+```
+
 ## ORM backend
 
 SQLAlchemy and Django ship in `reins.orm`. Both are thin adapters over
